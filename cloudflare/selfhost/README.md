@@ -41,6 +41,10 @@ created by the admin.
 
 ## Remote MCP and OAuth (local)
 
+The Worker supports MCP 2026-07-28 discovery and stateless tool calls. Older
+clients can still use the 2025 handshake and JSON responses. Each request
+checks its bearer token, and both paths share the same scoped tool registry.
+
 With `MCP=1` and `API_TOKENS=1` (the defaults), the local Worker at
 `http://localhost:8787/mcp` serves the remote MCP tools and OAuth discovery under
 `/.well-known/oauth-*` (plus `/api/oauth/*`). MCP clients that support OAuth can sign in with

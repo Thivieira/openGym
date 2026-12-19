@@ -63,9 +63,9 @@ export const INSTRUCTIONS = [
 
 /** A McpServer with the tools `scopes` allow. `around(fn, name)` runs each call (the HTTP server puts
  *  the request's profile around it). */
-export function buildServer({ scopes = null, around = fn => fn() } = {}) {
+export function buildServer({ scopes = null, around = fn => fn(), Server = McpServer } = {}) {
   // `name` is the id clients key tools by (mcp__opengym__…); `title` is what a client shows.
-  const server = new McpServer({ name: 'opengym', title: 'openGym', version: VERSION, websiteUrl: 'https://opengym.ch' }, { instructions: INSTRUCTIONS })
+  const server = new Server({ name: 'opengym', title: 'openGym', version: VERSION, websiteUrl: 'https://opengym.ch' }, { instructions: INSTRUCTIONS })
   for (const t of ALL_TOOLS) {
     if (!toolAllowed(t.name, scopes)) continue
     const annotations = WRITES.has(t.name)
@@ -81,8 +81,8 @@ export function buildServer({ scopes = null, around = fn => fn() } = {}) {
         return { isError: true, content: [{ type: 'text', text: `${err.code || 'ERROR'}: ${err.message}` }] }
       }
     }
-    if (WRITES.has(t.name)) server.registerTool(t.name, { description: t.description, inputSchema: z.looseObject(t.schema), annotations }, run)
-    else server.tool(t.name, t.description, t.schema, annotations, run)
+    const inputSchema = WRITES.has(t.name) ? z.looseObject(t.schema) : z.object(t.schema)
+    server.registerTool(t.name, { description: t.description, inputSchema, annotations }, run)
   }
   return server
 }

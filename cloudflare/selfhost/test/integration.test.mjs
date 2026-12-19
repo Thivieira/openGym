@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
+import { Client as ModernClient, StreamableHTTPClientTransport as ModernTransport } from '@modelcontextprotocol/client'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { startServer, signupPasskey } from './helpers.mjs'
@@ -373,6 +374,22 @@ test('Cloudflare self-host runtime: auth, sync, media, permissions, tokens, MCP,
     assert.equal(names.includes('update_workout'), false)
     assert.equal(names.includes('apply_week_plan'), false)
     assert.equal(names.includes('apply_calendar_week'), false)
+    // A fresh modern client needs discovery and the requested read only.
+    const methods = []
+    const modern = new ModernClient({ name: 'modern', version: '1' }, { versionNegotiation: { mode: 'auto' } })
+    await modern.connect(new ModernTransport(new URL(s.origin + '/mcp'), {
+      requestInit: { headers: { Authorization: 'Bearer ' + token } },
+      fetch: async (url, init) => {
+        methods.push(init.method === 'POST' ? JSON.parse(init.body).method : init.method)
+        return fetch(url, init)
+      }
+    }))
+    try {
+      const week = await modern.callTool({ name: 'get_week_plan', arguments: { start_date: '2026-12-21', timezone: 'America/Sao_Paulo' } })
+      assert.equal(JSON.parse(week.content[0].text).days[0].date, '2026-12-21')
+      assert.deepEqual(methods, ['server/discover', 'tools/call'])
+      assert.deepEqual((await modern.listTools()).tools.map(t => t.name).sort(), names)
+    } finally { await modern.close() }
     // Calling a tool the token's scopes do not allow is refused on the api side too.
     const denied = await s.request('PUT', '/api/token/data', {
       state: { workouts: [{ id: 'bad', d: '2026-10-20', entries: [] }] }, baseRev: data.data.rev

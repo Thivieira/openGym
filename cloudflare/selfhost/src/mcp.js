@@ -1,7 +1,7 @@
 // Authenticated remote MCP (/mcp) inside the Worker. Reuses the upstream mcp/src tools and
 // profile context; writes go through the Worker's own /api/token/* handlers without a loopback
 // network request. OAuth connector sign-in is intentionally not claimed here (see docs).
-import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
+import { createMcpHandler, isLegacyRequest, McpServer, WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server'
 import { buildServer, VERSION } from '../../../mcp/src/server.js'
 import { withProfile } from '../../../mcp/src/profile.js'
 import { json, HttpError } from './http.js'
@@ -63,7 +63,8 @@ export async function handleMcp(repo, request, env, cfg, internalFetch) {
   }
   const user = { id: identity.user.id, name: identity.user.name || '' }
   const scopes = { ...identity.row.scopes }
-  const server = buildServer({
+  const makeServer = () => buildServer({
+    Server: McpServer,
     scopes,
     around: async (fn, name) => {
       let data
@@ -78,21 +79,36 @@ export async function handleMcp(repo, request, env, cfg, internalFetch) {
       return withProfile({ user, scopes, api, state: data.state }, fn)
     }
   })
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: true,
-    maxRequestBodySize: MAX_BODY
-  })
   try {
-    await server.connect(transport)
-    const response = await transport.handleRequest(request)
+    const response = await serveProtocol(request, makeServer)
     response.headers.set('Cache-Control', 'no-store')
     return response
   } catch (e) {
     if (e?.status && e.status < 500) return rpcError(e.status, e.message || 'bad request')
     return rpcError(500, 'internal error')
+  }
+}
+
+// The SDK default legacy fallback streams SSE. Preserve JSON for existing clients.
+// Modern requests carry MCP-Method and go straight to the strict SDK validator.
+async function serveProtocol(request, makeServer) {
+  const limits = { maxRequestBodySize: MAX_BODY }
+  if (!request.headers.has('MCP-Method') && await isLegacyRequest(request, undefined, limits)) {
+    const server = makeServer()
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      ...limits, sessionIdGenerator: undefined, enableJsonResponse: true
+    })
+    try {
+      await server.connect(transport)
+      return await transport.handleRequest(request)
+    } finally {
+      await server.close()
+    }
+  }
+  const handler = createMcpHandler(makeServer, { ...limits, legacy: 'reject' })
+  try {
+    return await handler.fetch(request)
   } finally {
-    try { await transport.close() } catch {}
-    try { await server.close() } catch {}
+    await handler.close()
   }
 }
