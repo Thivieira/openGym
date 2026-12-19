@@ -68,14 +68,14 @@ the server's stderr.
 
 ## Tools
 
-Thirteen read-only tools, and six that write:
+Fifteen read-only tools, and eight that write:
 
 | Tool | What it answers |
 |---|---|
 | `list_routines` | What routines are saved in my profile? (names, exercise counts, the folder each sits in and the folders in use) |
 | `get_routine` | What does the Push Day routine prescribe? (sets/reps/weight and rest per exercise, per side, bodyweight, warm-ups, the training max under 5/3/1 or accumulation, back-off and sets to failure, and the routine's own `note`) |
 | `preview_session` | What will the app actually put on screen when I start this routine — after the progression policy and my history have overridden the plan? |
-| `get_week_plan` | What's planned when: the next seven days with their routines and how each was decided (coach week, a pinned session, an override, the weekday plan), the current coach week when one is running, and the weekday table. |
+| `get_week_plan` | What's planned when: seven days starting at optional `start_date` (default today in `timezone` or server time) with their routines and how each was decided (coach week, a pinned session, an override, the weekday plan), the current coach week when one is running, and the weekday table. |
 | `list_workouts` | Recent sessions — newest first, with dates, sets done/planned, volume, duration, PRs. |
 | `get_workout` | Full set-by-set breakdown of one session, by `workout_id` or by date. On a day with two sessions the date alone returns both ids to pick from rather than guessing at one. `form_videos` says how many sets were filmed; the videos themselves never leave the app. A set with a note of its own (set menu → Note) carries it as `sets[].note`; the session's note is `note`, each exercise's `entries[].note` (with `note_pinned` when it is pinned), and `attached_media` counts the photos and videos on the workout, which never leave the app either. Each set's tick time (`at`) and heart rate (`hr`, implausible readings dropped as the app drops them), and the session's `started_at`, `finished_at` and `hr`, place the work inside the session. |
 | `get_bodyweight` | Weigh-ins, one value per day (the profile's "Daily weigh-in value": morning, average or last), each day's readings with their times, the latest weight, the goal line, and deltas vs goal. |
@@ -85,7 +85,12 @@ Thirteen read-only tools, and six that write:
 | `get_programme` | My programmes (routines as a block of weeks with %1RM / RPE targets), and which week of the running one I'm in. |
 | `search_exercises` | Which exercise ids match "romanian deadlift" or "rear delt, dumbbell"? The library (built in plus your own) with body part, target and equipment, so a routine the assistant writes uses the exact exercise. |
 | `list_favourites` | The exercises I starred in the app, in the order I starred them. The app puts them first in its picker, so a routine the assistant builds can start from what I already like. |
-| `log_workout` | *Writes.* "I did dumbbell curls, 12 kg, 12/12/10" → a logged session in your history, on every device. Cardio too: "20 min treadmill at 3.5 mph, incline 7". Needs pairing or a token: [Logging workouts](#logging-workouts). |
+| `suggest_progression` | Deterministic next-session suggestions from the progression rule and history, annotated with recovery constraints (fatigued muscles suggest holding the planned load; progression is never mandatory and nothing is saved). |
+| `get_attendance` | Attendance counted from actually logged sessions per routine over a date range, including partial/fallback sessions labelled partial and unassigned freestyle sessions counted separately; missed planned days are never invented. |
+| `log_workout` | *Writes.* "I did dumbbell curls, 12 kg, 12/12/10" → a logged session in your history, on every device. Cardio too: "20 min treadmill at 3.5 mph, incline 7". Associates with the routine(s) scheduled for that date (or explicit `routine_id`/`routine_ids`; `freestyle: true` skips), accepts partial/fallback sessions with only the actual data, and returns attendance/partial details. Needs pairing or a token: [Logging workouts](#logging-workouts). |
+| `update_workout` | *Writes.* Correct a logged session (name, note, date/start/duration, routine association or replaced exercises/sets) with a dry-run preview, optional `expected_revision`, preserved workout id and rebuilt PR badges; omitted data stays as it was. Needs Workouts: Change directly. |
+| `apply_calendar_week` | *Writes.* Set existing routines, rest or clear overrides for specific dates in one seven-day window. Needs Plans: Change directly. See [One-time scheduling](#one-time-scheduling). |
+| `apply_week_plan` | *Writes.* Preview or atomically create/update several routines and assign weekdays (`on_existing`: reject/merge/replace) over one revision-checked write, with optional `expected_revision` and `idempotency_key` replay protection. Needs Plans: Change directly. |
 | `create_routine` | *Writes.* "Squat 5 × 5 at 100 kg, plank 3 × 60 s, Tuesdays and Fridays" → a routine in your plan. Also a progression rule (`policy`, for the routine or one exercise), a rep range (`reps_min` to `reps`), supersets (the same `superset` label on neighbouring exercises) and the bands a band exercise starts with (`bands`, by your band names; a weight there is refused, since it would stop the bands from moving up). A `folder` files it in Plan (an existing folder in any case joins it as that one is spelled). Per side (`side`, with `reps` the total of both sides as the app logs it), `bodyweight` (then `weight` is the load added) and the exercise's own weight step (`increment`). Warm-ups (`warmups`): its own sets as `{reps, percent | weight | bar}`, saved as percents of the work weight like the app's "Keep these warm-ups" so they climb with it, or `"auto"` / `"none"`. Training-max rules, per exercise only: `policy: "wendler"` (5/3/1) or `"accumulation"` (accumulation / intensification) with `training_max` and `training_max_increment` in `unit` (without a TM the rule starts from 90 % of the best estimated 1RM), and for accumulation `accumulation_percent`, `intensification_sets`, `intensification_reps`, `intensification_percent` and `intensification_sessions`. A top set and lighter back-off sets with `back_off_percent` (and `back_off_reps`), sets to failure with `sets_to_failure` (`"last"`, `"all"` or set numbers, `[]` for none), and a `note` for the whole routine. |
 | `update_routine` | *Writes.* Rename, replace or append exercises, move to another folder (`folder`, `""` takes it out) or to other weekdays; every slot keeps the settings you did not mention (its superset too). The same `policy`, `reps_min`, training-max fields, `back_off_percent`, `back_off_reps`, `sets_to_failure`, `superset`, `bands`, `side`, `bodyweight`, `increment` and `warmups` as `create_routine`; `note` replaces the routine's note (`""` clears it). `expected_revision` makes it all-or-nothing against what you saw. |
 | `delete_routine` | *Writes.* Only with `confirm: true` and the `expected_revision` from `get_routine`. |
@@ -259,3 +264,50 @@ a laptop and fails under `CI`). The workout it builds is tested in
 ## License
 
 AGPL-3.0-or-later, same as openGym.
+
+## One-time scheduling
+
+Use `list_routines` to replace the example IDs with existing IDs. Preview with
+`apply_calendar_week`. Only listed local dates change. The seven-day window can
+start on any date. The timezone determines today for coach scheduling.
+
+```json
+{
+  "start_date": "2026-12-21",
+  "timezone": "America/Sao_Paulo",
+  "idempotency_key": "dec21-plan-v1",
+  "dry_run": true,
+  "days": [
+    {"date":"2026-12-21","pick":["strength"]},
+    {"date":"2026-12-22","pick":["cardio"]},
+    {"date":"2026-12-23","pick":["strength"]},
+    {"date":"2026-12-24","pick":"rest"},
+    {"date":"2026-12-25","pick":"rest"},
+    {"date":"2026-12-26","pick":"rest"},
+    {"date":"2026-12-27","pick":"rest"}
+  ]
+}
+```
+
+Review `would_save.changes` for stored overrides and effective routine IDs.
+Coach sessions follow the app's pin rules. After confirmation, set `dry_run`
+to false and add `expected_revision` from the preview. Retry a lost response
+with the same key and payload. The profile retains the last 50 plan operations
+shared with `apply_week_plan`. On conflict, read and preview again.
+
+Read back using `get_week_plan` with
+`{"start_date":"2026-12-21","timezone":"America/Sao_Paulo"}` and again with
+`2026-12-28`. To restore normal scheduling for Thursday, preview a new key
+with `"days":[{"date":"2026-12-24","pick":"clear"}]`. Clearing removes the
+override, including any combined pick. To restore an earlier override, use
+its saved preview value instead.
+
+### Local calendar benchmark
+
+From the repository root run `node cloudflare/selfhost/scripts/bench-calendar.mjs`
+with Node 26. It exercises the Worker MCP handler with synthetic profiles and
+an in-memory repository, including profile JSON parsing and coach scheduling.
+The report shows median elapsed and process CPU milliseconds over 11 calls
+after four warmups for each case. It checks one auth lookup and one profile
+read per read or preview. These counts describe repository operations. D1
+latency, network time and the additional checks on a real save are excluded.

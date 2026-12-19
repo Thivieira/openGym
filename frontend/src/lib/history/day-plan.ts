@@ -30,25 +30,25 @@ import type { NextTrainingDay } from '../../types/history.ts'
  * other days. Once the session is done the pin is fulfilled and the day reads as if unpinned;
  * from today on, only when it was done in the pinned day's own week (pinState).
  */
-export function effectiveRoutineIds(S: State, iso: ISODate, today: ISODate = todayISO()): string[] {
+export function effectiveRoutineIds(S: State, iso: ISODate, today: ISODate = todayISO(), remaining?: string[]): string[] {
   const ov = S.dayPlan?.[iso]
   if (ov === 'rest') return []
   const list = dayPickList(S, iso)
   if (list) {
-    const left = list.filter(id => S.routines.some(r => r.id === id) && pinState(S, id, today, iso) !== 'done')
+    const left = list.filter(id => S.routines.some(r => r.id === id) && pinState(S, id, today, iso, remaining) !== 'done')
     if (left.length) return left
   }
-  const pin = pinState(S, ov, today, iso)
+  const pin = pinState(S, ov, today, iso, remaining)
   if (!pin && ov && S.routines.some(r => r.id === ov)) return [ov]
   const wd = new Date(iso + 'T12:00:00').getDay()
   // A routine in the loop this app runs has no weekday of its own, whichever segment is running
   // (#1913): its old fixed-week days would otherwise come back beside the rotation.
   const loop = loopIds(S)
   const weekday = ([] as string[]).concat(S.week![wd as Weekday] || []).filter(id => S.routines.some(r => r.id === id) && !loop.has(id))
-  const q = pin === 'open' ? ov : queueNext(S, iso, today)
+  const q = pin === 'open' ? ov : queueNext(S, iso, today, remaining)
   // The planner's weekday pointers stay hidden on the queue's day even when it has no session for
   // it (every remaining one pinned to another day): those sessions have their days.
-  const own = q || queueLiveOn(S, iso, today) ? weekday.filter(id => !S.queue!.ids.includes(id)) : weekday
+  const own = q || queueLiveOn(S, iso, today, remaining) ? weekday.filter(id => !S.queue!.ids.includes(id)) : weekday
   return q ? [q, ...own] : own
 }
 /**

@@ -2,7 +2,7 @@
    {0}/{1} template the lib returns so the LLM gets final text, not template strings.
    ISO dates are validated on the way in; the handlers never see 'yesterday'. */
 import { z } from 'zod'
-import { getState, getUser } from './state.js'
+import { getState, getUser } from './profile.js'
 import { setNoteOf } from '../../frontend/src/lib/set-notes.js'
 import { setTagCell } from '../../frontend/src/lib/set-tags.js'
 import { speedUnitOf } from '../../frontend/src/lib/speed.js'
@@ -24,7 +24,9 @@ import { isBackoff, backoffPctOf, backoffRepsOf } from '../../frontend/src/lib/b
 import { failureSetsOf } from '../../frontend/src/lib/failure-selection.ts'
 import { routineNoteOf } from '../../frontend/src/lib/routine-note.ts'
 import { convertStep } from '../../frontend/src/lib/units.js'
-import { loadOfWorkouts, rankOf, levelsOf } from '../../frontend/src/lib/muscles.ts'
+import { loadOfWorkouts, rankOf, levelsOf, musclesOf } from '../../frontend/src/lib/muscles.ts'
+import { fatigueOf } from '../../frontend/src/lib/recovery.ts'
+import { associationSummary } from './association.js'
 import { policyFor, profileRule } from '../../frontend/src/lib/progression.ts'
 import { buildSessionEntries, startsFromLast } from '../../frontend/src/lib/session-start.js'
 import { programmesOf, programmeStatus, programmeRoutineIds } from '../../frontend/src/lib/programmes.js'
@@ -183,6 +185,21 @@ function warmupsOf(S, cfg, mode) {
 
 /* ---------- the 8 tools ---------- */
 
+// Actual logged sessions associated with a routine: partial and fallback sessions count for
+// attendance (never inventing missing exercises or sets), and deleted routines keep their history.
+function sessionCountsFor(S, routineId) {
+  const rows = (S.workouts || []).filter(w => {
+    if (!w) return false
+    const ids = Array.isArray(w.routineIds) ? w.routineIds : (w.routineId ? [w.routineId] : [])
+    return ids.includes(routineId)
+  })
+  return {
+    completed: rows.length,
+    partial: rows.filter(w => associationSummary(S, w).partial).length,
+    last: rows.reduce((d, w) => (!d || String(w.d || '') > d ? String(w.d || '') : d), null) || null
+  }
+}
+
 /** list_routines — names + counts of each routine in the user's plan. */
 export const listRoutines = {
   name: 'list_routines',
@@ -206,7 +223,11 @@ export const listRoutines = {
         exercise_count: (r.ex || []).length,
         superset_groups: [...new Set((r.ex || []).map(e => e.sg).filter(Boolean))].length || 0,
         policy: policyFor(null, r, 'reps', profileRule(S)),
-        exclude_from_progression: r.excludeFromProgression === true
+        exclude_from_progression: r.excludeFromProgression === true,
+        weekdays: ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'].filter((_, d) => [].concat(S.week?.[d] || []).includes(r.id)),
+        completed_sessions: sessionCountsFor(S, r.id).completed,
+        partial_sessions: sessionCountsFor(S, r.id).partial,
+        last_completed: sessionCountsFor(S, r.id).last
       }))
     }
   }
@@ -318,24 +339,41 @@ export const getRoutine = {
   }
 }
 
+export const calendarZone = z.string().min(1).max(100).refine(zone => {
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: zone })
+    return !/^[+-]/.test(zone)
+  } catch { return false }
+}, 'Use a valid IANA time zone').describe('IANA time zone for today and coach precedence, e.g. America/Sao_Paulo. Dates remain local calendar labels.')
+
+export function calendarToday(timeZone) {
+  return timeZone ? new Intl.DateTimeFormat('sv-SE', { timeZone }).format(new Date()) : localIso(new Date())
+}
+
 /** get_week_plan — what's scheduled each weekday + today, and the coach week when one is running. */
 const DAY_NAMES = t('weekday_names')
 export const getWeekPlan = {
   name: 'get_week_plan',
-  description: t('tool_get_week_plan'),
-  schema: {},
-  handler: () => {
+  description: t('tool_get_week_plan') + ' Pass start_date for seven days starting on another date, e.g. {"start_date":"2026-12-21","timezone":"America/Sao_Paulo"}. Today and coach_week still describe today.',
+  schema: {
+    start_date: isoDate().optional().describe('First calendar date YYYY-MM-DD, defaults to today.'),
+    timezone: calendarZone.optional()
+  },
+  handler: ({ start_date, timezone } = {}) => {
     const S = getState()
     if (!S) return noState()
-    const today = new Date()
-    const isoToday = today.getFullYear() + '-' + String(today.getMonth() + 1).padStart(2, '0') + '-' + String(today.getDate()).padStart(2, '0')
-    const todayWd = today.getDay()
+    const isoToday = calendarToday(timezone)
+    const todayWd = new Date(isoToday).getUTCDay()
+    const start = Date.parse(start_date || isoToday)
     const routines = S.routines || []
-    const nameOf = id => routines.find(x => x.id === id)?.name || null
-    // A weekday holds a routine-id list (combine routines); older states hold one id.
-    const weekdayIds = d => [].concat(S.week?.[d] || []).filter(id => routines.some(x => x.id === id))
-    const todayIds = effectiveRoutineIds(S, isoToday, isoToday)
+    const byId = new Map(routines.map(r => [r.id, r]))
+    const nameOf = id => byId.get(id)?.name || null
+    // One completion scan for this profile and clock. Pins still resolve per date.
     const view = queueView(S, isoToday)
+    const remaining = view?.remaining
+    // A weekday holds a routine-id list (combine routines); older states hold one id.
+    const weekdayIds = d => [].concat(S.week?.[d] || []).filter(id => byId.has(id))
+    const todayIds = effectiveRoutineIds(S, isoToday, isoToday, remaining)
     // How a date's plan was decided — the same precedence as effectiveRoutineIds, named.
     const plannedBy = (iso, ids) => {
       const ov = S.dayPlan?.[iso]
@@ -343,20 +381,21 @@ export const getWeekPlan = {
       // A date given several routines in the app (dayPlanIds, frontend lib/day-pick.ts): the
       // routines its pick still trains, pinned when a coach-week session is among them.
       const pick = dayPick(S, iso)
-      if (pick.length > 1 && ids.length && ids.every(id => pick.includes(id))) return pick.some(id => pinState(S, id, isoToday, iso) === 'open') ? 'pinned' : 'override'
-      const pin = pinState(S, ov, isoToday, iso)
+      if (pick.length > 1 && ids.length && ids.every(id => pick.includes(id))) return pick.some(id => pinState(S, id, isoToday, iso, remaining) === 'open') ? 'pinned' : 'override'
+      const pin = pinState(S, ov, isoToday, iso, remaining)
       if (pin === 'open') return 'pinned'
-      if (!pin && ov && routines.some(x => x.id === ov)) return 'override'
-      if (ids.length && queueNext(S, iso, isoToday) === ids[0]) return 'coach'
+      if (!pin && ov && byId.has(ov)) return 'override'
+      if (ids.length && queueNext(S, iso, isoToday, remaining) === ids[0]) return 'coach'
       return ids.length ? 'weekday' : 'rest'
     }
     const days = Array.from({ length: 7 }, (_, i) => {
-      const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() + i, 12)
-      const iso = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
-      const ids = effectiveRoutineIds(S, iso, isoToday)
-      return { date: iso, weekday: d.getDay(), weekday_name: DAY_NAMES[d.getDay()], routine_ids: ids, routine_names: ids.map(nameOf), planned_by: plannedBy(iso, ids) }
+      const d = new Date(start + i * 86400000)
+      const iso = d.toISOString().slice(0, 10)
+      const ids = iso === isoToday ? todayIds : effectiveRoutineIds(S, iso, isoToday, remaining)
+      return { date: iso, weekday: d.getUTCDay(), weekday_name: DAY_NAMES[d.getUTCDay()], routine_ids: ids, routine_names: ids.map(nameOf), planned_by: plannedBy(iso, ids) }
     })
     return {
+      revision: S._rev ?? null,
       today: isoToday,
       today_routine_id: todayIds[0] ?? null,
       today_routine_name: todayIds.length ? nameOf(todayIds[0]) : null,
@@ -383,7 +422,7 @@ export const getWeekPlan = {
           routine_names: ids.map(nameOf),
           routine_id: ids[0] ?? null,
           routine_name: ids.length ? nameOf(ids[0]) : null,
-          routine_emoji: ids.length ? (routines.find(x => x.id === ids[0])?.emoji || null) : null,
+          routine_emoji: ids.length ? (byId.get(ids[0])?.emoji || null) : null,
           override_for_today_or_null: overrideForToday
         }
       })
@@ -398,9 +437,10 @@ export const listWorkouts = {
   schema: {
     from: isoDate().optional().describe(t('arg_from_workouts')),
     to: isoDate().optional().describe(t('arg_to')),
+    routine_id: z.string().min(1).optional().describe('Only sessions associated with this routine id (see list_routines).'),
     limit: z.number().int().min(1).max(200).optional().describe(t('arg_workout_limit'))
   },
-  handler: ({ from, to, limit }) => {
+  handler: ({ from, to, routine_id, limit }) => {
     const S = getState()
     if (!S) return noState()
     const lim = Math.min(Math.max(limit || 25, 1), 200)
@@ -408,9 +448,11 @@ export const listWorkouts = {
     // future — another device with a wrong clock — was listed first as the most recent session.
     const hi = to || todayIso()
     const all = (S.workouts || []).slice().sort((a, b) => (b.d || '').localeCompare(a.d || ''))
+    const idsOfW = w => Array.isArray(w.routineIds) ? w.routineIds : (w.routineId ? [w.routineId] : [])
     const matching = all.filter(w => {
       if (from && w.d < from) return false
       if (w.d > hi) return false
+      if (routine_id && !idsOfW(w).includes(routine_id)) return false
       return true
     })
     const filtered = matching.slice(0, lim)
@@ -431,7 +473,9 @@ export const listWorkouts = {
         id: w.id || null,
         date: w.d,
         routine_id: w.routineId || null,
+        routine_ids: idsOfW(w),
         routine_name: w.name || null,
+        ...(() => { const a = associationSummary(S, w); return { scheduled: a.scheduled, partial: a.partial, ...(a.missing_planned_exercise_ids ? { missing_planned_exercise_ids: a.missing_planned_exercise_ids } : {}) } })(),
         exercise_count: (w.entries || []).length,
         sets_done: setsDone(w),
         sets_planned: setUnitsTotal(w.entries),
@@ -503,7 +547,9 @@ export const getWorkout = {
         id: w.id || null,
         date: w.d,
         routine_id: w.routineId || null,
+        routine_ids: Array.isArray(w.routineIds) ? w.routineIds : (w.routineId ? [w.routineId] : []),
         routine_name: w.name || null,
+        ...associationSummary(S, w),
         unit: S.unit || 'kg',
         bodyweight_at_workout: w.bw || null,
         gym: gymOf(w),
@@ -1055,8 +1101,147 @@ export const listFavourites = {
   }
 }
 
+/** suggest_progression — deterministic next-session suggestion with recovery constraints. */
+export const suggestProgression = {
+  name: 'suggest_progression',
+  description: [
+    'Suggest the next session deterministically from the user\'s profile, progression rule and logged history (the same opening targets preview_session shows), annotated with the recovery model.',
+    'This is advisory only: progression is never mandatory, and nothing is saved. Each exercise has a concrete suggestion; when a muscle it works is still fatigued it recommends holding the planned load instead of adding weight.',
+    'Pass routine_id or date to choose the session; defaults to the routine scheduled on the date. Read-only; use log_workout only after the user says what they actually did.',
+  ].join(' '),
+  schema: {
+    routine_id: z.string().min(1).optional().describe('Routine to suggest for; defaults to the one scheduled on the date (get_week_plan).'),
+    date: isoDate().optional().describe('Date YYYY-MM-DD; defaults to today.')
+  },
+  handler: ({ routine_id, date }) => {
+    const S = getState()
+    if (!S) return noState()
+    const now = Date.now()
+    const iso = date || (new Date().getFullYear() + '-' + String(new Date().getMonth() + 1).padStart(2, '0') + '-' + String(new Date().getDate()).padStart(2, '0'))
+    const view = previewSession.handler({ ...(routine_id ? { routine_id } : {}), date: iso })
+    if (view.error) return view
+    const fatigue = fatigueOf(S.workouts || [], now, { unit: S.unit === 'lb' ? 'lb' : 'kg' })
+    const stateOf = v => v > 0.5 ? 'fatigued' : v > 0.25 ? 'recovering' : 'ready'
+    const fatigued = Object.entries(fatigue).filter(([, v]) => v > 0.5).map(([slug]) => slug)
+    const recovering = Object.entries(fatigue).filter(([, v]) => v > 0.25 && v <= 0.5).map(([slug]) => slug)
+    const exercises = (view.exercises || []).map(ex => {
+      const exMeta = exerciseOf(ex.id, S)
+      const load = musclesOf(exMeta)
+      const tired = Object.entries(load || {})
+        .filter(([slug, w]) => (Number(w) || 0) >= 0.25 && (Number(fatigue[slug]) || 0) > 0.5)
+        .sort((a, b) => (Number(fatigue[b[0]]) || 0) - (Number(fatigue[a[0]]) || 0) || (Number(b[1]) || 0) - (Number(a[1]) || 0))
+        .map(([slug]) => ({ muscle: slug, fatigue: Math.round((Number(fatigue[slug]) || 0) * 100) / 100, state: stateOf(Number(fatigue[slug]) || 0) }))
+      const work = (ex.opening_sets || []).filter(s => s.phase === 'work')
+      const open = work[0] || {}
+      const plannedW = ex.planned?.weight
+      const openW = open.w ?? null
+      const progressed = ex.differs_from_plan === true || (plannedW != null && openW != null && openW !== plannedW)
+      let action, weight, reps, sec, min
+      if (tired.length) {
+        action = 'hold'
+        weight = plannedW != null ? plannedW : openW
+        reps = ex.planned?.reps ?? open.r ?? null
+        sec = ex.planned?.sec ?? open.sec ?? null
+        min = ex.planned?.min ?? open.min ?? null
+      } else if (progressed) {
+        action = 'progress'
+        weight = openW
+        reps = open.r ?? null
+        sec = open.sec ?? null
+        min = open.min ?? null
+      } else {
+        action = 'maintain'
+        weight = openW
+        reps = open.r ?? null
+        sec = open.sec ?? null
+        min = open.min ?? null
+      }
+      return {
+        id: ex.id, name: ex.name, mode: ex.mode,
+        planned: ex.planned,
+        opening_sets: ex.opening_sets,
+        progression_rule: ex.policy, progression_rule_name: ex.policy_name,
+        progression_planned: progressed,
+        recovery_constraints: { fatigued_muscles: tired, fatigued: tired.length > 0 },
+        suggestion: {
+          action, optional: true,
+          weight: weight ?? null,
+          ...(ex.mode === 'reps' ? { reps: reps ?? null } : {}),
+          ...(ex.mode === 'time' ? { seconds: sec ?? null } : {}),
+          ...(ex.mode === 'cardio' ? { minutes: min ?? null } : {}),
+          reason: tired.length
+            ? `recovery: ${tired.map(t => t.muscle).join(', ')} still fatigued; holding the planned target is available, not required`
+            : progressed ? (ex.prescription?.why || `progression rule ${ex.policy_name} opens at the suggested target`) : 'matches the routine plan'
+        }
+      }
+    })
+    return {
+      date: iso, routine_id: view.routine_id, routine_name: view.routine_name,
+      unit: view.unit, deterministic: true, progression_mandatory: false,
+      recovery: { fatigued, fatigued_states: fatigued.map(slug => ({ muscle: slug, state: stateOf(fatigue[slug]) })), recovering, model: 'fatigueOf' },
+      exercises,
+      ...(view.rest_day ? { rest_day: true, note: view.note } : {})
+    }
+  }
+}
+
+/** get_attendance — actually logged sessions per routine over a date range. */
+export const getAttendance = {
+  name: 'get_attendance',
+  description: [
+    'Count attendance from actually logged sessions, per routine, over an optional date range (from/to, YYYY-MM-DD; to defaults to today).',
+    'A session associated with a scheduled or explicit routine counts for it; a partial or fallback session counts too and is labelled partial. Nothing is invented: unlogged planned days are not counted as attended and missing exercises/sets are never filled in. Freestyle sessions are counted separately.',
+  ].join(' '),
+  schema: {
+    from: isoDate().optional().describe('First date YYYY-MM-DD (inclusive); omit for all history.'),
+    to: isoDate().optional().describe('Last date YYYY-MM-DD (inclusive); defaults to today.'),
+    routine_id: z.string().min(1).optional().describe('Only this routine id.')
+  },
+  handler: ({ from, to, routine_id }) => {
+    const S = getState()
+    if (!S) return noState()
+    const hi = to || todayIso()
+    const all = (S.workouts || []).filter(w => w && (!from || w.d >= from) && w.d <= hi)
+    const workouts = routine_id ? all.filter(w => associationSummary(S, w).routine_ids.includes(routine_id)) : all
+    const stats = new Map()
+    for (const r of (S.routines || [])) stats.set(r.id, { routine_id: r.id, routine_name: r.name, completed_sessions: 0, partial_sessions: 0, full_sessions: 0, dates: [] })
+    let associated = 0, unassigned = 0, partial = 0
+    for (const w of workouts) {
+      const a = associationSummary(S, w)
+      const ids = a.routine_ids
+      if (!ids.length) { if (!routine_id) unassigned++; continue }
+      associated++
+      if (a.partial) partial++
+      for (const id of ids) {
+        let row = stats.get(id)
+        if (!row) {
+          row = { routine_id: id, routine_name: null, completed_sessions: 0, partial_sessions: 0, full_sessions: 0, dates: [] }
+          stats.set(id, row)
+        }
+        row.completed_sessions++
+        if (a.partial) row.partial_sessions++; else row.full_sessions++
+        if (w.d && !row.dates.includes(w.d)) row.dates.push(w.d)
+        row.last_completed = !row.last_completed || w.d > row.last_completed ? w.d : row.last_completed
+      }
+    }
+    const routines = [...stats.values()].filter(r => !routine_id || r.routine_id === routine_id).map(r => ({ ...r, dates: r.dates.sort() }))
+    return {
+      from: from || null, to: hi,
+      total_sessions: workouts.length,
+      attendance_counted: associated,
+      associated_sessions: associated,
+      unassigned_sessions: unassigned,
+      partial_sessions: partial,
+      full_sessions: Math.max(0, associated - partial),
+      orphan_associations: 0,
+      routines
+    }
+  }
+}
+
 export const TOOLS = [
-  listRoutines, getRoutine, previewSession, getWeekPlan, listWorkouts, getWorkout, getBodyweight, getMeasurements, estimate1rm, muscleBalance, getProgramme, searchExercises, listFavourites
+  listRoutines, getRoutine, previewSession, getWeekPlan, listWorkouts, getWorkout, getBodyweight, getMeasurements, estimate1rm, muscleBalance, getProgramme, searchExercises, listFavourites,
+  suggestProgression, getAttendance
 ]
 
 function noState() {

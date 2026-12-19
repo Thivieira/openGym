@@ -1,0 +1,21 @@
+{
+  "name": "opengym-cloudflare-selfhost",
+  "private": true,
+  "type": "module",
+  "description": "Optional Cloudflare Workers + D1 + private R2 deployment target for upstream openGym",
+  "license": "AGPL-3.0-or-later",
+  "scripts": {
+    "dev": "wrangler dev --local --config wrangler.jsonc",
+    "build": "npm --prefix ../../frontend run build && node ../../scripts/catalogue/stage-media.mjs ../../frontend/dist && node scripts/preflight.mjs && wrangler deploy --dry-run --outdir .wrangler/dry-run --config wrangler.jsonc",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs",
+    "db:local": "wrangler d1 migrations apply DB --local --config wrangler.jsonc"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^13.3.3",
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

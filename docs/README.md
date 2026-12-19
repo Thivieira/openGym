@@ -40,6 +40,7 @@ to install.
 | [Integrations](INTEGRATIONS.md) | You're turning on webhooks (`INTEGRATIONS`), or letting them reach your home network |
 | [Trainers](TRAINERS.md) | You're turning on gyms, gym leads and trainers (`TRAINERS`), or want admins to see training data again (`ADMIN_DATA_VIEW`) |
 | [NixOS](NIX.md) | You run NixOS and want openGym native: flake packages and a NixOS module, no Docker |
+| [Cloudflare (optional)](CLOUDFLARE.md) | You want the optional Workers + D1 + private R2 self-host target (passkeys, sync, media, MCP) and its compatibility limits |
 | [Security](../SECURITY.md) | You host it for other people, or want to report a vulnerability |
 
 All settings live in `.env`; [`.env.example`](../.env.example) explains each one, and the

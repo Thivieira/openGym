@@ -12,7 +12,7 @@
 import crypto from 'node:crypto'
 import { z } from 'zod'
 import { getRoutine, withCustomsIndexed } from './tools.js'
-import { localUid, invalidate, withProfile, currentProfile } from './state.js'
+import { localUid, invalidate, withProfile, currentProfile } from './profile.js'
 import { apiConfig, apiFetch, profilePaths } from './api-client.js'
 import { savesOf, WRITE_LIMIT } from './write-tools.js'
 import { createRoutine, updateRoutine, removeRoutine, routineWeekdays, ROUTINE_LIMITS, WARMUP_LIMITS, WEEKDAYS, POLICY_INPUTS, TM_LIMITS } from '../../frontend/src/lib/routine-write.ts'
@@ -41,15 +41,16 @@ export async function writePlan({ change, exact = null, dryRun = false, env, fet
   const now = Date.now()
   const saves = savesOf(crypto.createHash('sha256').update(cfg.token).digest('hex'), now)
   if (!dryRun && saves.length >= WRITE_LIMIT) throw fail('ERATE', `already ${WRITE_LIMIT} saves in the last hour, the most this takes in one go; nothing was saved`)
-  const me = await apiFetch(cfg, paths.me, opts)
-  const uid = me.body?.user?.id
+  const profile = currentProfile()
+  const input = !fetchImpl && profile?.planInput
+  const uid = input ? profile.user.id : (await apiFetch(cfg, paths.me, opts)).body?.user?.id
   if (typeof uid !== 'string' || !uid) throw fail('EAPI', `the openGym server did not say which profile the token belongs to (GET ${paths.me}); nothing was saved`)
   const local = localUid()
   if (local && local !== uid) {
     console.error(`[opengym-mcp] the token is for profile ${uid}, this server reads ${local}`)
     throw fail('EPROFILE', 'the token belongs to another profile than the one this server reads: nothing was saved (the ids are on the server\'s stderr)')
   }
-  let got = await apiFetch(cfg, paths.data, opts)
+  let got = input ? { body: input } : await apiFetch(cfg, paths.data, opts)
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const doc = got.body?.state
     if (!doc || typeof doc !== 'object') throw fail('ENOSTATE', 'this profile has no synced data on the server yet: open openGym and sign in on a device once, then try again')
@@ -57,9 +58,11 @@ export async function writePlan({ change, exact = null, dryRun = false, env, fet
     if (exact != null && rev !== exact) {
       return { saved: false, conflict: true, revision: rev, message: `The profile changed since revision ${exact} (it is at ${rev} now). Nothing was saved: read the routine again (get_routine), show the user what it is now, and ask before trying again.` }
     }
-    const S = structuredClone(doc)
-    const out = change(S)
+    const S = got.body === input ? doc : structuredClone(doc)
+    const out = change(S, rev)
     if (out.problems) return { saved: false, problems: out.problems, next: 'Nothing was saved. Settle these with the user (pick a candidate id, fix a number) and call again.' }
+    if (out.conflict) return { saved: false, conflict: true, revision: rev, message: out.message || `The profile changed since revision ${exact} (it is at ${rev} now). Nothing was saved: read the routine again (get_routine), show the user what it is now, and ask before trying again.` }
+    if (out.unchanged) return { saved: false, unchanged: true, ...view(S, out), revision: rev }
     const shown = view(S, out)
     if (dryRun) return { saved: false, dry_run: true, would_save: shown, revision: rev }
     const put = await apiFetch(cfg, paths.data, { ...opts, method: 'PUT', body: { state: S, baseRev: rev, ...(typeof got.body.wid === 'string' ? { baseWid: got.body.wid } : typeof doc._wid === 'string' ? { baseWid: doc._wid } : {}) } })

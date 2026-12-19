@@ -134,14 +134,14 @@ export function queueRemaining(S: State, today: ISODate = todayISO()): string[] 
  * null, so the calendar and the reminders do not paint the same session onto every day.
  * Dates are compared as ISO strings; `today` is passed in so callers and tests agree on it.
  */
-export function queueNext(S: State, iso: ISODate, today: ISODate): string | null {
+export function queueNext(S: State, iso: ISODate, today: ISODate, remaining?: string[]): string | null {
   const q = queueOf(S)
   if (!q) return null
   // The one date the queue answers for is known before any workout is looked at — the calendar
   // asks for thirty dates in a row, so the done-scan runs only for the one that can match.
   const on = today > q.startsOn ? today : q.startsOn
   if (iso !== on) return null
-  return nextOn(S, queueRemaining(S, today), on, today)
+  return nextOn(S, remaining ?? queueRemaining(S, today), on, today)
 }
 
 /**
@@ -165,9 +165,9 @@ const nextOn = (S: State, remaining: string[], on: ISODate, today: ISODate): str
  * null there because every remaining session is pinned to another day: the planner's weekday
  * pointers stay hidden behind the queue on that day (history.js) whatever it answers.
  */
-export function queueLiveOn(S: State, iso: ISODate, today: ISODate): boolean {
+export function queueLiveOn(S: State, iso: ISODate, today: ISODate, remaining?: string[]): boolean {
   const q = queueOf(S)
-  return !!q && iso === (today > q.startsOn ? today : q.startsOn) && queueRemaining(S, today).length > 0
+  return !!q && iso === (today > q.startsOn ? today : q.startsOn) && (remaining ?? queueRemaining(S, today)).length > 0
 }
 
 /**
@@ -177,10 +177,10 @@ export function queueLiveOn(S: State, iso: ISODate, today: ISODate): boolean {
  * override. null: not a queue session (or no queue), the plain override rules apply. Without
  * `iso` a done session's pin is fulfilled, the rule for a pin before today.
  */
-export function pinState(S: State, id: string | null | undefined, today: ISODate = todayISO(), iso?: ISODate | null): 'open' | 'done' | null {
+export function pinState(S: State, id: string | null | undefined, today: ISODate = todayISO(), iso?: ISODate | null, remaining?: string[]): 'open' | 'done' | null {
   const q = queueOf(S)
   if (!q || !id || !q.ids.includes(id)) return null
-  if (!isDone(S, q, id, today)) return 'open'
+  if (remaining ? remaining.includes(id) : !isDone(S, q, id, today)) return 'open'
   if (!iso || iso < today) return 'done'
   // Planned for today or later: fulfilled only by training it in that day's own week, up to the day.
   const from = weekKey(iso, weekStartOf(S))

@@ -1,11 +1,17 @@
-/* opengym-mcp state — reads ./data/state-<uid>.json + db.json (read-only). Cached with an
+/* opengym-mcp state — reads ./data/state-<uid>.json + db.json (read-only). Cached with a
    fs.watch + mtime fallback so a session the api server just wrote is visible on the next
-   tool call without a restart. */
+   tool call without a restart. The shared profile context lives in profile.js so the same tools
+   can run in a data-free runtime (Cloudflare Worker) without importing this file. */
 import fs from 'node:fs'
 import path from 'node:path'
-import { AsyncLocalStorage } from 'node:async_hooks'
-import { applyExerciseMerges } from '../../frontend/src/lib/exercise-merge.js'
 import { t } from './i18n.js'
+import {
+  registerDiskProfile, withProfile, currentProfile,
+  getState as contextState, getUser as contextUser, localUid as contextLocalUid, invalidate as contextInvalidate,
+  shaped, defaultsShape
+} from './profile.js'
+
+export { withProfile, currentProfile }
 
 const DATA_DIR = process.env.OPENGYM_DATA || path.join(process.cwd(), 'data')
 // Whether a data directory was asked for, as opposed to the ./data guess.
@@ -92,22 +98,9 @@ function ambiguousUid(ids) {
   return err
 }
 
-/* A profile that is not on this disk (remote.js): the HTTP server, and stdio without
-   OPENGYM_DATA, read it from the api with a token. Everything below asks this first, so the tools
-   run unchanged for whichever profile the request is for, and two requests at once never see
-   each other's (AsyncLocalStorage follows each one through its awaits). */
-const profileCtx = new AsyncLocalStorage()
-
-/** Runs `fn` against `profile`: { state, user: { id, name }, api?: { base, token }, scopes? }. */
-export function withProfile(profile, fn) {
-  return profileCtx.run({ ...profile, state: profile.state ? shaped(profile.state) : null }, fn)
-}
-/** The profile of the request in hand, or null for this disk's. */
-export const currentProfile = () => profileCtx.getStore() || null
-
 // Idempotent. Picks the uid, loads db.json, attaches the watcher, primes state.
 export function init() {
-  if (profileCtx.getStore()) return
+  if (currentProfile()) return
   if (_uid !== null) return
   if (!fs.existsSync(DATA_DIR)) {
     console.error(`[opengym-mcp] OPENGYM_DATA dir does not exist: ${DATA_DIR}`)
@@ -142,10 +135,7 @@ export function init() {
   } catch { /* fs.watch unsupported on this platform; tools will re-read on mtime change */ }
 }
 
-// Returns the state object, or null for a fresh account that never signed in on a device.
-export function getState() {
-  const p = profileCtx.getStore()
-  if (p) return p.state
+function diskState() {
   init()
   const file = stateFile(_uid)
   // Re-read if the file's mtime changed since our last load — covers watcher omissions and
@@ -174,25 +164,18 @@ export function getState() {
   return _state
 }
 
-// Returns the user record (id + name). No passkey material, no VAPID keys, no push subs.
-export function getUser() {
-  const p = profileCtx.getStore()
-  if (p) return { id: p.user.id, name: p.user.name || 'Profile', created: null }
+function diskUser() {
   init()
   const u = _db.users.find(x => x.id === _uid) || { id: _uid, name: 'Profile', created: null }
   return { id: u.id, name: u.name, created: u.created || null }
 }
-
-export const dataDir = () => DATA_DIR
 
 // The profile this server is set up for, which log_workout holds a token against: OPENGYM_UID
 // when it is given, whether or not its data is readable here, else the one the data directory
 // names. null only when nothing names one: no OPENGYM_UID, no OPENGYM_DATA and no ./data, the
 // remote-server setup. A data directory that was asked for and cannot be read, or that holds
 // several profiles, throws: a broken mount is no licence to write to whichever profile the token is.
-export function localUid() {
-  const p = profileCtx.getStore()
-  if (p) return p.user.id
+function diskLocalUid() {
   if (_uid !== null) return _uid
   const envUid = (process.env.OPENGYM_UID || '').trim()
   if (envUid) return envUid
@@ -201,13 +184,23 @@ export function localUid() {
   return _uid
 }
 
-// Drop the cached state, so the next read sees a write log_workout just made without waiting for
-// the watcher. Only meaningful when this data directory is the one the server writes.
-export function invalidate() {
-  profileCtx.getStore()?.invalidate?.()
+function diskInvalidate() {
   _state = undefined
   _loadedMtime = 0
 }
+
+registerDiskProfile({
+  getState: diskState,
+  getUser: diskUser,
+  localUid: diskLocalUid,
+  invalidate: diskInvalidate
+})
+
+export const getState = () => contextState()
+export const getUser = () => contextUser()
+export const localUid = () => contextLocalUid()
+export const invalidate = () => contextInvalidate()
+export const dataDir = () => DATA_DIR
 
 // Test-only: work against a passed-in state, not the disk.
 export function _seedStateForTests(state) {
@@ -219,21 +212,4 @@ export function _seedStateForTests(state) {
   if (_watcher) { _watcher.close(); _watcher = null }
 }
 
-// A stored profile as the tools read it: the app's defaults under it, and an exercise merged into
-// another in the app (#656, lib/exercise-merge.js) read as the one it went into wherever a copy
-// still names it, the way the app's own copies are brought in line when they meet.
-function shaped(stored) {
-  const st = Object.assign({}, defaultsShape(), stored)
-  try { applyExerciseMerges(st) } catch { /* the copy as stored, then */ }
-  return st
-}
-
-function defaultsShape() {
-  return {
-    unit: 'kg', restSec: 90, sound: true, lang: 'en',
-    theme: 'dark', accent: 'lime', body: 'male', targetW: null,
-    bodyweight: [], routines: [], week: {}, dayPlan: {},
-    exWeights: {}, workouts: [], customEx: [], gifSize: 'full',
-    reminder: { on: false, time: '08:00', tz: null }
-  }
-}
+export { shaped, defaultsShape }

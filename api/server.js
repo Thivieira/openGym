@@ -2465,6 +2465,17 @@ const userById = uid => db.users.find(u => u.id === uid) || null;
 // A client metadata document (CIMD) comes from the public internet only: the integrations' outbound
 // rule, so a client_id pointing into the server's own network is never fetched.
 const CIMD_LOOKUP = outboundLookup();
+const cimdFetchDoc = url => new Promise((resolve, reject) => {
+  const req = https.get(url, { headers: { Accept: 'application/json', 'User-Agent': 'openGym' }, timeout: 5000, lookup: CIMD_LOOKUP }, res => {
+    if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+    let size = 0; const chunks = [];
+    res.on('data', d => { size += d.length; if (size > 5120) { req.destroy(new Error('larger than 5 KB')); return; } chunks.push(d); });
+    res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('not JSON')); } });
+    res.on('error', reject);
+  });
+  req.on('timeout', () => req.destroy(new Error('timed out')));
+  req.on('error', reject);
+});
 // Registering a client and starting a sign-in need no session: a budget per address, so nobody
 // can rewrite db.json in a loop, push a real person's waiting sign-in out of the 1000 kept, or
 // have the server fetch one client metadata document after another.
@@ -2510,7 +2521,7 @@ function oauthRoutes() {
       const q = new URL(req.url, 'http://x').searchParams;
       const opts = { issuer: OAUTH_ORIGIN, resource: MCP_RESOURCE };
       if (oauth.isCimdId(q.get('client_id'))) {
-        const c = await oauth.resolveCimd(q.get('client_id'), { lookup: CIMD_LOOKUP });
+        const c = await oauth.resolveCimd(q.get('client_id'), { fetchDoc: cimdFetchDoc });
         if (!c.ok) { res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }); return res.end('openGym could not start this sign-in: ' + c.error); }
         opts.client = c.client;
       }

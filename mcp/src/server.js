@@ -10,30 +10,32 @@ import { TOOLS } from './tools.js'
 import { WRITE_TOOLS } from './write-tools.js'
 import { ROUTINE_TOOLS } from './routine-tools.js'
 import { BODYWEIGHT_TOOLS } from './bodyweight-tools.js'
+import { applyWeekPlanTool, applyCalendarWeekTool } from './plan-tools.js'
 
 export const VERSION = '0.2.0'
-export const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS, ...ROUTINE_TOOLS, ...BODYWEIGHT_TOOLS]
+export const ALL_TOOLS = [...TOOLS, ...WRITE_TOOLS, ...ROUTINE_TOOLS, applyWeekPlanTool, applyCalendarWeekTool, ...BODYWEIGHT_TOOLS]
 
 // What each tool needs of a scoped token: [category, level] (api/tokens.js TOKEN_CATEGORIES).
 export const TOOL_NEEDS = {
   list_routines: ['plans', 'view'], get_routine: ['plans', 'view'], preview_session: ['plans', 'view'],
   get_week_plan: ['plans', 'view'], get_programme: ['plans', 'view'],
-  list_workouts: ['workouts', 'view'], get_workout: ['workouts', 'view'], estimate_1rm: ['workouts', 'view'],
+  suggest_progression: [['plans', 'view'], ['workouts', 'view']],
+  list_workouts: ['workouts', 'view'], get_workout: ['workouts', 'view'], estimate_1rm: ['workouts', 'view'], get_attendance: ['workouts', 'view'],
   muscle_balance: ['workouts', 'view'], get_bodyweight: ['bodyweight', 'view'],
   get_measurements: ['measurements', 'view'],
   // The library is not the user's data: any token that may see workouts or plans gets it.
   search_exercises: [['workouts', 'view'], ['plans', 'view']],
   // The starred shortlist is picked from the library, for planning and logging alike.
   list_favourites: [['workouts', 'view'], ['plans', 'view']],
-  log_workout: ['workouts', 'apply'],
-  create_routine: ['plans', 'apply'], update_routine: ['plans', 'apply'], delete_routine: ['plans', 'apply'],
+  log_workout: ['workouts', 'apply'], update_workout: ['workouts', 'apply'],
+  create_routine: ['plans', 'apply'], update_routine: ['plans', 'apply'], delete_routine: ['plans', 'apply'], apply_week_plan: ['plans', 'apply'], apply_calendar_week: ['plans', 'apply'],
   // One of the user's own exercises, for the plans an assistant builds (the api files customEx under
   // Workouts and Plans alike; this tool asks for Plans, where making exercises belongs).
   create_exercise: ['plans', 'apply'],
   log_bodyweight: ['bodyweight', 'apply'],
 }
 const RANK = { off: 0, view: 1, apply: 2 }
-const WRITES = new Set(['log_workout', 'create_routine', 'update_routine', 'delete_routine', 'create_exercise', 'log_bodyweight'])
+const WRITES = new Set(['log_workout', 'update_workout', 'create_routine', 'update_routine', 'delete_routine', 'apply_week_plan', 'apply_calendar_week', 'create_exercise', 'log_bodyweight'])
 
 /** Whether a token holding `scopes` can use tool `name`. No scopes (the data folder, a paired
  *  session): every tool. A tool not in TOOL_NEEDS is never offered to a scoped token. */
@@ -50,16 +52,16 @@ export function toolAllowed(name, scopes) {
 export const INSTRUCTIONS = [
   'openGym is the user\'s own gym tracker: their routines, weekly plan, logged workouts and body weight.',
   'Read before you advise: list_routines and get_week_plan for the plan, list_workouts and estimate_1rm for how training went, muscle_balance for what is under- or over-trained, list_favourites for the exercises the user starred, get_bodyweight and get_measurements for the body.',
-  'To build or change a plan, find each exercise with search_exercises and pass its id, then call create_routine or update_routine with dry_run: true, show the user the preview and save only after they agree.',
+  'To build or change a plan, find each exercise with search_exercises and pass its id, then call create_routine or update_routine with dry_run: true, show the user the preview and save only after they agree. For dated one-time changes use apply_calendar_week. For recurring weekdays use apply_week_plan with its own dry_run preview, expected_revision when confirmed and idempotency_key for retries.',
   'An exercise the library lacks is added as the user\'s own with create_exercise (or create_custom on a routine\'s exercise), once they confirm the name.',
   'For cardio routine targets, put `minutes`, `speed`, and optional `incline` on the exercise object; use `speed_unit` for kmh or mph. A note does not set a numeric duration. Do not apply these fields to slots already in distance mode; change the mode in the app first.',
   'Routines can sit in folders in Plan (a programme, a training block): list_routines has the folders in use and each routine\'s own, and `folder` on create_routine or update_routine files one. Put a new routine beside the ones it belongs with, and ask when it is not clear which folder. A folder named Archive (or that word in the user\'s language) is for routines no longer in use: it stays folded and its routines are left off the watch, so file nothing there the user still trains with.',
-  'To log a session the user describes, use log_workout (dry_run first if you had to guess anything); a weigh-in, log_bodyweight.',
-  'Weights are in the profile\'s unit (kg or lb) unless you say otherwise. Deleting needs the user\'s explicit yes.',
+  'To log a session the user describes, use log_workout (dry_run first if you had to guess anything): it associates the session with the scheduled routine unless freestyle: true or an explicit routine_id is given, and partial sessions keep the association without inventing sets. Correct a logged session with update_workout after showing its preview; a weigh-in, log_bodyweight.',
+  'Weights are in the profile\'s unit (kg or lb) unless you say otherwise; dates and times use the profile\'s local clock/unit and are never silently converted. Deleting needs the user\'s explicit yes.',
   'A tool that is missing was not granted: the user picks what you may see and change when they connect openGym.',
 ].join(' ')
 
-/** A McpServer with the tools `scopes` allow. `around(fn)` runs each call (the HTTP server puts
+/** A McpServer with the tools `scopes` allow. `around(fn, name)` runs each call (the HTTP server puts
  *  the request's profile around it). */
 export function buildServer({ scopes = null, around = fn => fn() } = {}) {
   // `name` is the id clients key tools by (mcp__opengym__…); `title` is what a client shows.
@@ -73,8 +75,8 @@ export function buildServer({ scopes = null, around = fn => fn() } = {}) {
       try {
         // A write keeps the keys it does not know (loose objects) only to say them (#1613).
         const ignored = WRITES.has(t.name) ? ignoredFields(t.schema, params || {}) : []
-        const result = await around(() => t.handler(params || {}))
-        return { content: [{ type: 'text', text: JSON.stringify(withIgnored(result, ignored), null, 2) }] }
+        const result = await around(() => t.handler(params || {}), t.name)
+        return { content: [{ type: 'text', text: JSON.stringify(withIgnored(result, ignored)) }] }
       } catch (err) {
         return { isError: true, content: [{ type: 'text', text: `${err.code || 'ERROR'}: ${err.message}` }] }
       }

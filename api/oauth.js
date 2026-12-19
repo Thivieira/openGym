@@ -29,7 +29,6 @@
  *
  * Pure functions over a `db` and two in-memory maps; server.js mounts the routes. */
 import crypto from 'node:crypto';
-import https from 'node:https';
 import { TOKEN_CATEGORIES, TOKEN_LEVELS, TOKEN_DAYS, cleanTokenScopes, rotateToken, sameHash } from './tokens.js';
 
 export const CLIENTS_MAX = 300;
@@ -184,12 +183,12 @@ const CIMD_TTL_MS = 3600000;
  * their own); the default goes out over https with `lookup` (server.js passes the outbound guard,
  * so a document address on a private network is never fetched), five seconds, 5 KB, no redirects.
  */
-export async function resolveCimd(id, { fetchDoc, lookup, now = Date.now() } = {}) {
+export async function resolveCimd(id, { fetchDoc, now = Date.now() } = {}) {
   if (!isCimdId(id)) return { ok: false, error: 'not a client metadata document address' };
   const hit = cimdCache.get(id);
   if (hit && now - hit.at < CIMD_TTL_MS) return hit.r;
   let doc;
-  try { doc = await (fetchDoc || (u => getJson(u, lookup)))(id); }
+  try { doc = await (fetchDoc || fetchJson)(id); }
   catch (e) { return { ok: false, error: 'the client metadata document could not be fetched: ' + (e?.message || e) }; }
   const r = cimdClient(id, doc);
   if (cimdCache.size > 200) cimdCache.delete(cimdCache.keys().next().value);
@@ -198,18 +197,14 @@ export async function resolveCimd(id, { fetchDoc, lookup, now = Date.now() } = {
 }
 export const _clearCimdCache = () => cimdCache.clear();
 
-function getJson(url, lookup) {
-  return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers: { Accept: 'application/json', 'User-Agent': 'openGym' }, timeout: 5000, ...(lookup ? { lookup } : {}) }, res => {
-      if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
-      let size = 0; const chunks = [];
-      res.on('data', d => { size += d.length; if (size > 5120) { req.destroy(new Error('larger than 5 KB')); return; } chunks.push(d); });
-      res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { reject(new Error('not JSON')); } });
-      res.on('error', reject);
-    });
-    req.on('timeout', () => req.destroy(new Error('timed out')));
-    req.on('error', reject);
-  });
+// A transport-neutral fallback (the Worker and Node both have fetch). The Node server passes its
+// own guarded fetchDoc (outboundLookup) so a client_id cannot point into a private network.
+async function fetchJson(url) {
+  const res = await fetch(url, { headers: { Accept: 'application/json', 'User-Agent': 'openGym' }, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  if (res.status !== 200) throw new Error('HTTP ' + res.status);
+  const raw = await res.text();
+  if (raw.length > 5120) throw new Error('larger than 5 KB');
+  try { return JSON.parse(raw); } catch { throw new Error('not JSON'); }
 }
 
 /* ---------- authorize, consent ---------- */

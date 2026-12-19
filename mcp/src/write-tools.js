@@ -10,11 +10,14 @@
 import crypto from 'node:crypto'
 import { z } from 'zod'
 import { isoDate, entryView, withCustomsIndexed } from './tools.js'
-import { localUid, invalidate } from './state.js'
+import { localUid, invalidate } from './profile.js'
 import { apiConfig, apiFetch, profilePaths } from './api-client.js'
 import { buildLoggedWorkout, appendLoggedWorkout, findDuplicate, BODY_PARTS, LOG_LIMITS } from '../../frontend/src/lib/log-workout.ts'
 import { friendlyDuration } from './labels.js'
 import { toSpeed, speedUnitOf, KMH_PER_MPH } from '../../frontend/src/lib/speed.js'
+import { stampWorkout } from '../../frontend/src/lib/sync-merge.ts'
+import { rebuildPrHistory } from '../../frontend/src/lib/workout-date.ts'
+import { associationOf, associationSummary } from './association.js'
 
 const localIso = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
 const hhmm = t => { const d = new Date(t); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') }
@@ -143,6 +146,9 @@ export const logWorkout = {
     note: z.string().max(500).optional().describe('A note on the whole session.'),
     unit: z.enum(['kg', 'lb']).optional().describe('The unit the user gave weights in; defaults to the profile\'s. Converted when it differs.'),
     speed_unit: z.enum(['kmh', 'mph']).optional().describe('The unit cardio speeds (and distances: km or mi) are given in; defaults to the profile\'s.'),
+    routine_id: z.string().min(1).optional().describe('The routine this session completed, when the user says which one (listed by list_routines). Defaults to the routine(s) scheduled for the date; a subset of its exercises is accepted as a partial session.'),
+    routine_ids: z.array(z.string().min(1)).max(10).optional().describe('The routines planned on that date when several were combined (the app stores a list). Takes precedence over routine_id.'),
+    freestyle: z.boolean().optional().describe('true records a freestyle session not tied to the scheduled routine. Omit to associate with the schedule for that date when one exists.'),
     exercises: z.array(z.looseObject({
       exercise: z.string().min(1).max(120).describe('Exercise name as the user said it ("dumbbell curl"), or an exercise id from search_exercises or an earlier answer.'),
       create_custom: z.boolean().optional().describe('Create this as the user\'s own exercise when the library has nothing matching. Only after the user confirms.'),
@@ -179,7 +185,7 @@ export const logWorkout = {
     let got = await apiFetch(cfg, paths.data, opts)
     // A description without a unit is in the profile's, as the profile was when first read: a
     // retry after another device switched kg ↔ lb reads the same numbers the same way.
-    let unit = null, meanings = null
+    let unit = null, meanings = null, assoc = null
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       const doc = got.body?.state
       if (!doc || typeof doc !== 'object') {
@@ -195,6 +201,15 @@ export const logWorkout = {
       if (built.problems) {
         return { logged: false, problems: built.problems, next: 'Nothing was saved. Settle these with the user (pick a candidate id, fix a set) and call again.' }
       }
+      if (!assoc) {
+        const today = localIso(new Date(now))
+        assoc = associationOf(S, params, input.date, today)
+        if (assoc.problems) {
+          return { logged: false, problems: assoc.problems, next: 'Nothing was saved. Pick a routine id from list_routines, or pass freestyle: true, and call again.' }
+        }
+      }
+      built.workout.routineIds = assoc.ids
+      built.workout.routineId = assoc.ids[0] ?? null
       // What each dumbbell weight meant on the first read stays what it means on a retry.
       meanings = meanings || Object.fromEntries(built.workout.entries.map(e => [e.id, e.target?.dbLoad || 'as']))
       const su = params.speed_unit || speedUnitOf(S)
@@ -210,7 +225,7 @@ export const logWorkout = {
             appendLoggedWorkout(copy, built, { now, allowDuplicate: params.allow_duplicate === true }))
           if (tried.added) { shown = tried.workout; against = copy }
         }
-        return { logged: false, dry_run: true, would_log: viewOf(shown, against, built, su), ...(refused ? { duplicate_of: dup.workout.id } : {}) }
+        return { logged: false, dry_run: true, would_log: viewOf(shown, against, built, su), ...associationSummary(S, shown), ...(refused ? { duplicate_of: dup.workout.id } : {}) }
       }
       const added = withCustomsIndexed({ customEx: [...(S.customEx || []), ...built.customEx] }, () =>
         appendLoggedWorkout(S, built, { now, allowDuplicate: params.allow_duplicate === true }))
@@ -225,7 +240,7 @@ export const logWorkout = {
         // day and at which revision. Never the token, and nothing the model sees.
         const sets = added.workout.entries.reduce((n, e) => n + e.sets.length, 0)
         console.error(`[opengym-mcp] log_workout saved ${added.workout.id} for ${added.workout.d} (${added.workout.entries.length} exercises, ${sets} sets), rev ${put.body?.rev ?? '?'}`)
-        return { logged: true, ...viewOf(added.workout, S, built, su), revision: put.body?.rev ?? null }
+        return { logged: true, ...viewOf(added.workout, S, built, su), ...associationSummary(S, added.workout), revision: put.body?.rev ?? null }
       }
       // Another device wrote in between: the server sent its current document back with the 409,
       // so the workout is built again on top of that one. A 409 without one (a proxy's page) is
@@ -239,4 +254,200 @@ export const logWorkout = {
   },
 }
 
-export const WRITE_TOOLS = [logWorkout]
+
+// A saved workout read back in the same shape log_workout answers, for edits that only touch
+// metadata (no new exercise description to build/resolve).
+function viewExisting(w, S, speedUnit = speedUnitOf(S)) {
+  const resolved = { resolved: (w.entries || []).map(e => ({ id: e.id, input: undefined })), customEx: [] }
+  return viewOf(w, S, resolved, speedUnit)
+}
+
+const normalizeWorkout = (S, w) => {
+  const list = []
+  let placed = false
+  for (const x of S.workouts || []) {
+    if (x && w && x.id === w.id) {
+      if (!placed) { list.push(w); placed = true }
+    } else list.push(x)
+  }
+  if (!placed) list.push(w)
+  list.sort((a, b) => String(a?.d || '').localeCompare(String(b?.d || '')) || (Number(a?.start) || 0) - (Number(b?.start) || 0))
+  return list
+}
+
+export const updateWorkout = {
+  name: 'update_workout',
+  description: [
+    'Correct a workout already in the user\'s openGym history, identified by workout_id from list_workouts or get_workout. This edits actual logged data, never a routine or its plan.',
+    'Pass only what changed: `name`, `note`, `date`, `start`, `duration_min`, the routine association (`routine_id` / `routine_ids`, or freestyle: true), or `exercises` (the same shape as log_workout) to replace the logged exercises/sets with the corrected actual values. Omitted fields stay as they are; omitted sets are not invented.',
+    'Call with dry_run: true first, show the user the before/after preview, and save once they agree. Pass expected_revision from the document when the user confirmed against what they saw; if another device wrote since, nothing is saved and you get a conflict to read again.',
+    'PR badges for the session\'s exercises are rebuilt; confirmed training weights and other sessions are left alone. For a mistaken duplicate, do not invent a delete here: keep the real session and log the corrected one.',
+  ].join(' '),
+  schema: {
+    workout_id: z.string().min(1).describe('The session id from list_workouts / get_workout.'),
+    name: logWorkout.schema.name,
+    note: logWorkout.schema.note,
+    date: logWorkout.schema.date,
+    start: logWorkout.schema.start,
+    duration_min: logWorkout.schema.duration_min,
+    unit: logWorkout.schema.unit,
+    speed_unit: logWorkout.schema.speed_unit,
+    routine_id: logWorkout.schema.routine_id,
+    routine_ids: logWorkout.schema.routine_ids,
+    freestyle: logWorkout.schema.freestyle,
+    exercises: logWorkout.schema.exercises.optional().describe('Corrected exercises and actual sets for this session (same shape as log_workout). Replaces the session\'s exercises; omit to keep them.'),
+    expected_revision: z.number().int().min(0).optional().describe('The profile revision the user confirmed against (from list_workouts/get_workout/list_routines). If the profile moved, nothing is saved.'),
+    dry_run: z.boolean().optional().describe('Build and return the corrected preview without saving.')
+  },
+  handler: async (params, { env = process.env, fetchImpl } = {}) => {
+    const cfg = apiConfig(env)
+    const opts = fetchImpl ? { fetchImpl } : {}
+    const now = Date.now()
+    const paths = profilePaths(cfg)
+    const saves = savesOf(crypto.createHash('sha256').update(cfg.token).digest('hex'), now)
+    if (!params.dry_run && saves.length >= WRITE_LIMIT) {
+      throw fail('ERATE', `update_workout already saved ${WRITE_LIMIT} times in the last hour, the most this takes in one go; nothing was saved`)
+    }
+    const me = await apiFetch(cfg, paths.me, opts)
+    const uid = me.body?.user?.id
+    if (typeof uid !== 'string' || !uid) throw fail('EAPI', `the openGym server did not say which profile the token belongs to (GET ${paths.me}); nothing was saved`)
+    const local = localUid()
+    if (local && local !== uid) throw fail('EPROFILE', 'OPENGYM_TOKEN belongs to another profile than the one this server reads: nothing was saved')
+    let got = await apiFetch(cfg, paths.data, opts)
+    const today = localIso(new Date(now))
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const doc = got.body?.state
+      if (!doc || typeof doc !== 'object') {
+        return { edited: false, problems: [{ field: 'state', problem: 'this profile has no synced data on the server yet' }] }
+      }
+      const rev = got.body?.rev ?? 0
+      if (params.expected_revision != null && rev !== params.expected_revision) {
+        return { edited: false, conflict: true, revision: rev, message: `The profile changed since revision ${params.expected_revision} (it is at ${rev} now). Nothing was saved: read the workout again (get_workout), show the user what it is now, and ask before trying again.` }
+      }
+      const S = structuredClone(doc)
+      const old = (S.workouts || []).find(w => w && w.id === params.workout_id)
+      if (!old) {
+        return { edited: false, problems: [{ field: 'workout_id', input: params.workout_id, problem: 'no workout with this id; list_workouts has the available ids' }] }
+      }
+      const hasChange = ['name', 'note', 'date', 'start', 'duration_min', 'routine_id', 'routine_ids', 'freestyle', 'exercises'].some(k => params[k] !== undefined)
+      if (!hasChange) return { edited: false, problems: [{ field: 'workout', problem: 'nothing to change: pass name, note, date, start, duration_min, routine association or exercises' }] }
+
+      const date = params.date || old.d
+      if (params.date !== undefined && params.date > today) {
+        return { edited: false, problems: [{ field: 'date', problem: 'cannot be in the future' }] }
+      }
+      let ids = Array.isArray(old.routineIds) ? old.routineIds : (old.routineId ? [old.routineId] : [])
+      const assocGiven = params.routine_id !== undefined || params.routine_ids !== undefined || params.freestyle !== undefined
+      if (assocGiven) {
+        const assoc = associationOf(S, params, date, today)
+        if (assoc.problems) return { edited: false, problems: assoc.problems }
+        ids = assoc.ids
+      }
+
+      let next
+      let rebuilt = null
+      const entriesChanged = params.exercises !== undefined
+      if (entriesChanged) {
+        const oldDuration = old.end > old.start ? Math.max(1, Math.round((old.end - old.start) / 60000)) : undefined
+        const input = inputOf({
+          date,
+          start: params.start !== undefined ? params.start : (Number(old.start) > 0 ? hhmm(old.start) : undefined),
+          duration_min: params.duration_min !== undefined ? params.duration_min : oldDuration,
+          name: params.name !== undefined ? params.name : old.name,
+          note: params.note !== undefined ? params.note : old.note,
+          unit: params.unit,
+          speed_unit: params.speed_unit,
+          exercises: params.exercises
+        })
+        const built = withCustomsIndexed(S, () => buildLoggedWorkout(S, input, { now, unit: params.unit }))
+        if (built.problems) return { edited: false, problems: built.problems, next: 'Nothing was saved. Settle these with the user and call again.' }
+        rebuilt = built
+        next = {
+          ...old,
+          ...built.workout,
+          id: old.id,
+          bw: old.bw ?? null,
+          ...(old.tz ? { tz: old.tz } : {}),
+          ...(old.gym ? { gym: old.gym } : {}),
+          note: params.note !== undefined ? built.workout.note : old.note,
+        }
+        if (params.note !== undefined && !params.note) delete next.note
+        next.routineIds = ids
+        next.routineId = ids[0] ?? null
+        const sameEntries = JSON.stringify((old.entries || []).map(e => [e.id, e.sets])) === JSON.stringify((next.entries || []).map(e => [e.id, e.sets]))
+        if (sameEntries && old.d === next.d && old.start === next.start && old.end === next.end && (old.name || 'Workout') === (next.name || 'Workout') && (old.note || '') === (next.note || '') && JSON.stringify(ids) === JSON.stringify(Array.isArray(old.routineIds) ? old.routineIds : (old.routineId ? [old.routineId] : []))) {
+          return { edited: false, unchanged: true, ...viewExisting(old, S), ...associationSummary(S, old), revision: rev }
+        }
+      } else {
+        // Metadata / association-only edit. Validate date and timing like a logged session.
+        const base = { ...old }
+        if (params.name !== undefined) {
+          const n = String(params.name || '').trim().slice(0, 80)
+          if (!n) return { edited: false, problems: [{ field: 'name', problem: 'a workout needs a name' }] }
+          base.name = n
+        }
+        if (params.note !== undefined) {
+          const n = String(params.note || '').trim().slice(0, 500)
+          if (n) base.note = n; else delete base.note
+        }
+        if (params.date !== undefined) {
+          if (params.date > today) return { edited: false, problems: [{ field: 'date', problem: 'cannot be in the future' }] }
+          base.d = params.date
+        }
+        const oldDuration = old.end > old.start ? Math.max(1, Math.round((old.end - old.start) / 60000)) : undefined
+        const duration = params.duration_min !== undefined ? params.duration_min : oldDuration
+        let startTime = params.start !== undefined ? params.start : (Number(old.start) > 0 ? hhmm(old.start) : undefined)
+        if (params.date !== undefined || params.start !== undefined || params.duration_min !== undefined) {
+          if (!startTime) startTime = '18:00'
+          const startMs = new Date(`${base.d}T${startTime}:00`).getTime()
+          if (!Number.isFinite(startMs)) return { edited: false, problems: [{ field: 'start', problem: 'HH:MM is needed when changing the time' }] }
+          if (startMs > now) return { edited: false, problems: [{ field: 'start', problem: 'is later than now' }] }
+          const dur = duration != null ? Math.max(1, Math.min(LOG_LIMITS.maxDurationMin, Math.round(duration))) : Math.max(1, Math.round((Number(old.end) - Number(old.start)) / 60000) || 1)
+          const endMs = startMs + dur * 60000
+          if (params.date !== undefined && params.date > today) return { edited: false, problems: [{ field: 'date', problem: 'cannot be in the future' }] }
+          if (endMs > now) return { edited: false, problems: [{ field: 'duration_min', problem: 'the edited session would end later than now' }] }
+          base.start = startMs
+          base.end = endMs
+        }
+        base.routineIds = ids
+        base.routineId = ids[0] ?? null
+        const same = old.name === base.name && (old.note || '') === (base.note || '') && old.d === base.d
+          && Number(old.start) === Number(base.start) && Number(old.end) === Number(base.end)
+          && JSON.stringify(Array.isArray(old.routineIds) ? old.routineIds : (old.routineId ? [old.routineId] : [])) === JSON.stringify(ids)
+        if (same) return { edited: false, unchanged: true, ...viewExisting(old, S), ...associationSummary(S, old), revision: rev }
+        next = base
+      }
+
+      const stamped = stampWorkout(next, now)
+      const touched = [...new Set([...(old.entries || []), ...(stamped.entries || [])].map(e => e.id).filter(Boolean))]
+      S.workouts = normalizeWorkout(S, stamped)
+      if (touched.length) S.workouts = rebuildPrHistory(S.workouts, touched, stamped)
+      S._ts = Math.max(now, (Number(S._ts) || 0) + 1)
+
+      const shown = viewOf(stamped, S, rebuilt || { resolved: (stamped.entries || []).map(e => ({ id: e.id, input: undefined })), customEx: [] }, speedUnitOf(S))
+      if (params.dry_run) {
+        return { edited: false, dry_run: true, would_edit: { ...shown, ...associationSummary(S, stamped) }, revision: rev }
+      }
+      const put = await apiFetch(cfg, paths.data, {
+        ...opts, method: 'PUT',
+        body: { state: S, baseRev: rev, ...(typeof got.body?.wid === 'string' ? { baseWid: got.body.wid } : typeof doc._wid === 'string' ? { baseWid: doc._wid } : {}) }
+      })
+      if (put.status !== 409) {
+        invalidate()
+        saves.push(now)
+        console.error(`[opengym-mcp] update_workout saved ${stamped.id} for ${stamped.d}, rev ${put.body?.rev ?? '?'}`)
+        return { edited: true, ...shown, ...associationSummary(S, stamped), revision: put.body?.rev ?? null }
+      }
+      if (params.expected_revision != null) {
+        return { edited: false, conflict: true, revision: put.body?.rev ?? null, message: 'Another device saved in between. Nothing was saved: read the workout again and ask before trying again.' }
+      }
+      if (!put.body?.state || typeof put.body.state !== 'object' || typeof put.body.rev !== 'number') {
+        throw fail('EAPI', 'the openGym server answered 409 without the current profile; nothing was saved')
+      }
+      got = { status: 200, body: { state: put.body.state, rev: put.body.rev, ...(put.body.wid ? { wid: put.body.wid } : {}) } }
+    }
+    throw fail('ECONFLICT', `the profile kept changing on the server (${MAX_ATTEMPTS} attempts); nothing was saved, try again in a moment`)
+  }
+}
+
+export const WRITE_TOOLS = [logWorkout, updateWorkout]

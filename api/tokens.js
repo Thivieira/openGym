@@ -44,6 +44,8 @@ export const KEY_CATEGORY = {
   workouts: ['workouts'], exWeights: ['workouts'], sessionTargets: ['plans'],
   customEx: ['workouts', 'plans'],
   routines: ['plans'], week: ['plans'], dayPlan: ['plans'], dayPlanIds: ['plans'], queue: ['plans'], rotation: ['plans'],
+  // Idempotency records for bulk week-plan applies (MCP apply_week_plan); plan data, no secrets.
+  mcpOps: ['plans'],
   scheduleMode: ['plans'], programmes: ['plans'], programme: ['plans'],
   loadKind: ['plans'], barWeights: ['plans'],
   bodyweight: ['bodyweight'], targetW: ['bodyweight'], rateGoal: ['bodyweight'],

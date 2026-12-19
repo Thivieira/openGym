@@ -10,7 +10,7 @@
    profile, so it only ever travels over https — plain http to this machine aside, the exception
    passkeys make too — and it is never put into a result or an error message. */
 
-import { currentProfile } from './state.js'
+import { currentProfile } from './profile.js'
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]', '::1'])
 // What a session token is made of (api/server.js makeSession: `uid:exp:ver` and a base64url MAC).
@@ -67,10 +67,11 @@ export function apiConfig(env = process.env) {
  * One request. Resolves { status, body } for 2xx and 409 (a conflict is the caller's to merge);
  * throws EAUTH, ETOOBIG, EAPI otherwise. `fetchImpl` is for tests.
  */
-export async function apiFetch(cfg, path, { method = 'GET', body, timeoutMs = TIMEOUT_MS, fetchImpl = fetch } = {}) {
+export async function apiFetch(cfg, path, { method = 'GET', body, timeoutMs = TIMEOUT_MS, fetchImpl } = {}) {
+  const ctxFetch = currentProfile()?.api?.fetchImpl
   let res
   try {
-    res = await fetchImpl(cfg.base + path, {
+    res = await (fetchImpl || ctxFetch || fetch)(cfg.base + path, {
       method,
       headers: { authorization: 'Bearer ' + cfg.token, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       body: body !== undefined ? JSON.stringify(body) : undefined,

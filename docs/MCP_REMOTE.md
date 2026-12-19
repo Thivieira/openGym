@@ -108,6 +108,16 @@ or plain-http openGym works with the token header from a local client such as Cl
 Claude Desktop's local servers, not as a connector; the app says so on that screen. Anthropic's
 traffic comes from `160.79.104.0/21` if you allowlist.
 
+**On the Cloudflare Worker target.** The optional Worker deployment serves the same discovery
+documents, `/api/oauth/register`, `/api/oauth/authorize`, `/api/oauth/request`,
+`/api/oauth/approve|deny`, `/api/oauth/token` and `/api/oauth/revoke`, with `MCP=1` and
+`API_TOKENS=1` (the defaults in `cloudflare/selfhost/wrangler.jsonc`). Clients, pending consent
+requests (10 minute TTL) and single-use codes live in D1 under the `oauth` scope; codes are stored
+by SHA-256 hash and the scoped `ogt_` token is only created at the code exchange, so no live
+bearer or refresh token is stored in a consent or code row. Refresh rotation, revocation and the
+same ten-token per-profile cap are shared with the Docker API. See
+[docs/CLOUDFLARE.md](CLOUDFLARE.md) for the local Worker demo and test command.
+
 ### Ask it
 
 "Make me three full-body routines with only bodyweight and a pull-up bar", "how did my bench go this
@@ -129,8 +139,10 @@ preview writes with `dry_run`, save after the user agrees.
 | list_favourites | Workouts or Plans: See (the exercises you starred) |
 | get_bodyweight | Body weight: See |
 | get_measurements | Measurements: See |
-| log_workout | Workouts: Change directly |
-| create_routine, update_routine, delete_routine, create_exercise | Plans: Change directly |
+| log_workout, update_workout | Workouts: Change directly |
+| suggest_progression | Workouts or Plans: See |
+| get_attendance | Workouts: See |
+| create_routine, update_routine, delete_routine, create_exercise, apply_week_plan | Plans: Change directly |
 | log_bodyweight | Body weight: Change directly |
 
 `update_routine` with `expected_revision` and `delete_routine` (which needs it, and
@@ -151,6 +163,45 @@ estimate.
 
 A field a write tool does not know is not applied, and the answer names it in `ignored_fields`
 (a typo, or a setting the tools do not take yet), so nothing is reported as saved that was not.
+
+## Conversational plan and workout flow
+
+The remote tools cover a full conversation from a weekly plan to confirmed history:
+
+1. **Plan and assign.** `search_exercises` resolves stable exercise ids. `apply_week_plan` previews
+   (`dry_run: true`) or atomically creates/updates several routines and assigns them to weekdays
+   (`on_existing: "reject" | "merge" | "replace"`). Pass `expected_revision` when the user
+   confirmed against a revision the assistant read, and an `idempotency_key` so a retry after a
+   lost response returns the recorded result without writing again. Any invalid routine id,
+   weekday or ref rejects the whole batch; a preview writes nothing.
+2. **Fetch and inspect.** `list_routines`, `get_routine` and `get_week_plan` read back the routine
+   ids, weekday assignments and current revision. `suggest_progression` returns deterministic,
+   optional next-session suggestions from the progression rule and history, with recovery-model
+   constraints (fatigued muscles suggest holding the planned load; progression is never mandatory).
+3. **Log what happened.** `log_workout` defaults to the routine(s) scheduled for the session date
+   (or an explicit `routine_id`/`routine_ids`; use `freestyle: true` for an unplanned session). A
+   partial or fallback session is accepted, keeps only the actual exercises/sets/reps/weights/
+   times, marks `partial: true` with missing planned exercise ids, and still counts attendance.
+   Retrying the same description returns `duplicate: true` without a second write.
+4. **Confirm history and correct safely.** `list_workouts` (with optional `routine_id`) and
+   `get_workout` show the associated `routine_ids`, actual sets and partial flag. `get_attendance`
+   counts logged sessions per routine, separating full, partial and unassigned ones without
+   inventing missed sessions. `update_workout` previews (`dry_run: true`) and applies a safe
+   correction to name/note/time/association or replaced exercises/sets, keeps the workout id,
+   rebuilds PR badges and refuses a stale `expected_revision` instead of overwriting another
+   device's work. `apply_week_plan` handles plan edits the same way.
+
+**Client-specific write support.** The tools a client sees are exactly what the token or OAuth
+consent grants. In Claude, ChatGPT and Gemini's OAuth flow the person ticks each category's level
+on the consent screen: `See` exposes read tools, `Change directly` exposes the matching write
+tools (`Workouts` for `log_workout`/`update_workout`, `Plans` for routines/`apply_week_plan`/
+`create_exercise`, `Body weight` for `log_bodyweight`). A plan that only grants read tools (for
+example some ChatGPT plans or a token created with only See) simply does not list write tools;
+the API refuses them again with `403 scope` if called directly. Local stdio clients configured
+with a paired session have full access; with an `ogt_` token they get the token's categories.
+The Docker HTTP container and the Cloudflare Worker expose the same tool set, scopes, revision
+checks and sync semantics. Clients without OAuth support connect with an `Authorization: Bearer
+ogt_…` header; OAuth is for clients that can run the discovery/PKCE flow.
 
 ## Security notes
 

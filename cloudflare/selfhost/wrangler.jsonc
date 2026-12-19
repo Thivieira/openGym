@@ -1,0 +1,74 @@
+// Optional self-hosted openGym on Cloudflare Workers + D1 + private R2.
+// This is NOT the opengym.ch failover Worker in ../wrangler.jsonc. Replace the placeholder
+// database id, bucket name, Worker name and the ORIGIN / RP_ID pair before deploying.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "opengym-selfhost",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "assets": {
+    "directory": "../../frontend/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/api/*",
+      "/mcp",
+      "/mcp/*",
+      "/.well-known/*",
+      "/exercise-media/clip/*"
+    ]
+  },
+  // Replace with your own custom domain before going live. Kept as an example only.
+  "routes": [
+    {
+      "pattern": "gym.example.com",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "opengym",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "opengym-media"
+    }
+  ],
+  "triggers": {
+    "crons": ["17 * * * *"]
+  },
+  "vars": {
+    "ORIGIN": "https://gym.example.com",
+    "RP_ID": "gym.example.com",
+    "RP_NAME": "openGym",
+    "INVITE_ONLY": "0",
+    "ALLOW_GUEST": "1",
+    "PASSWORD_LOGIN": "0",
+    "FIRST_USER_ADMIN": "0",
+    "API_TOKENS": "1",
+    "MCP": "1",
+    "SESSION_DAYS": "90",
+    "MEDIA_UPLOADS": "1",
+    "MEDIA_QUOTA_MB": "200",
+    "MEDIA_IMAGE_MAX_MB": "2",
+    "MEDIA_GIF_MAX_MB": "8",
+    "MEDIA_VIDEO_MAX_MB": "25",
+    "MEDIA_VIDEO_MAX_SEC": "60",
+    "MEDIA_AUDIO_MAX_MB": "2",
+    "MEDIA_GC_GRACE_DAYS": "14",
+    "MEDIA_UPLOADS_PER_HOUR": "600",
+    "AUDIT_LOG": "1",
+    "AUDIT_DAYS": "90",
+    "AUDIT_MAX": "5000"
+  },
+  "observability": {
+    "enabled": false
+  }
+}
