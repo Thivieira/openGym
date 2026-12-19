@@ -9,6 +9,24 @@ import { tokenAuth, readTokenData } from './sync.js'
 
 const TOKEN_RE = /^ogt_[A-Za-z0-9_-]{43}$/
 const MAX_BODY = 1024 * 1024
+const METADATA_TTL_SECONDS = 60
+const metadataHints = {
+  'server/discover': { ttlMs: METADATA_TTL_SECONDS * 1000, cacheScope: 'private' },
+  'tools/list': { ttlMs: METADATA_TTL_SECONDS * 1000, cacheScope: 'private' }
+}
+
+// HTTP 200 can carry an RPC error. Require the SDK's matching result hint too.
+async function setCachePolicy(request, response) {
+  response.headers.set('Cache-Control', 'no-store')
+  const method = request.headers.get('MCP-Method')
+  if (!Object.hasOwn(metadataHints, method) || response.status !== 200 ||
+      !response.headers.get('content-type')?.startsWith('application/json')) return
+  const rpc = await response.clone().json().catch(() => null)
+  if (rpc?.error || rpc?.result?.cacheScope !== 'private' ||
+      rpc.result.ttlMs !== metadataHints[method].ttlMs) return
+  response.headers.set('Cache-Control', `private, max-age=${METADATA_TTL_SECONDS}, must-revalidate`)
+  response.headers.append('Vary', 'Authorization, MCP-Method, MCP-Protocol-Version, Accept, Origin')
+}
 
 const rpcError = (status, message, headers = {}) => json(
   { jsonrpc: '2.0', error: { code: -32000, message }, id: null },
@@ -67,10 +85,7 @@ export async function handleMcp(repo, request, env, cfg, internalFetch) {
     Server: McpServer,
     // Only protocol metadata may be reused within the same authorization context.
     // Calls always authenticate, check current permissions and read fresh data.
-    cacheHints: {
-      'server/discover': { ttlMs: 60000, cacheScope: 'private' },
-      'tools/list': { ttlMs: 60000, cacheScope: 'private' }
-    },
+    cacheHints: metadataHints,
     scopes,
     around: async (fn, name) => {
       let data
@@ -87,7 +102,7 @@ export async function handleMcp(repo, request, env, cfg, internalFetch) {
   })
   try {
     const response = await serveProtocol(request, makeServer)
-    response.headers.set('Cache-Control', 'no-store')
+    await setCachePolicy(request, response)
     return response
   } catch (e) {
     if (e?.status && e.status < 500) return rpcError(e.status, e.message || 'bad request')

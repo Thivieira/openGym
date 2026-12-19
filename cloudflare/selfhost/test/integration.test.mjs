@@ -384,9 +384,21 @@ test('Cloudflare self-host runtime: auth, sync, media, permissions, tokens, MCP,
         const response = await fetch(url, init)
         const method = methods.at(-1)
         if (method === 'server/discover' || method === 'tools/list') {
+          assert.equal(response.headers.get('cache-control'), 'private, max-age=60, must-revalidate')
+          const vary = response.headers.get('vary').toLowerCase().split(/,\s*/)
+          for (const field of ['authorization', 'mcp-method', 'mcp-protocol-version', 'accept', 'origin']) assert.ok(vary.includes(field))
           const { result } = await response.clone().json()
           assert.equal(result.cacheScope, 'private')
           assert.equal(result.ttlMs, 60000)
+        } else {
+          assert.equal(response.headers.get('cache-control'), 'no-store')
+          if (method === 'tools/call') {
+            const headers = new Headers(init.headers)
+            headers.set('MCP-Method', 'tools/list')
+            const mismatch = await fetch(url, { ...init, headers })
+            assert.equal(mismatch.headers.get('cache-control'), 'no-store')
+            assert.ok((await mismatch.json()).error)
+          }
         }
         return response
       }
