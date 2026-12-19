@@ -65,6 +65,12 @@ export async function handleMcp(repo, request, env, cfg, internalFetch) {
   const scopes = { ...identity.row.scopes }
   const makeServer = () => buildServer({
     Server: McpServer,
+    // Only protocol metadata may be reused within the same authorization context.
+    // Calls always authenticate, check current permissions and read fresh data.
+    cacheHints: {
+      'server/discover': { ttlMs: 60000, cacheScope: 'private' },
+      'tools/list': { ttlMs: 60000, cacheScope: 'private' }
+    },
     scopes,
     around: async (fn, name) => {
       let data

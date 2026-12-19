@@ -381,7 +381,14 @@ test('Cloudflare self-host runtime: auth, sync, media, permissions, tokens, MCP,
       requestInit: { headers: { Authorization: 'Bearer ' + token } },
       fetch: async (url, init) => {
         methods.push(init.method === 'POST' ? JSON.parse(init.body).method : init.method)
-        return fetch(url, init)
+        const response = await fetch(url, init)
+        const method = methods.at(-1)
+        if (method === 'server/discover' || method === 'tools/list') {
+          const { result } = await response.clone().json()
+          assert.equal(result.cacheScope, 'private')
+          assert.equal(result.ttlMs, 60000)
+        }
+        return response
       }
     }))
     try {
